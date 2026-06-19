@@ -244,8 +244,9 @@ def analyze_check(
     url = check.get("detailsUrl") or check.get("link") or ""
     run_id = extract_run_id(url)
     job_id = extract_job_id(url)
+    check_name = check.get("name", "")
     base: dict[str, Any] = {
-        "name": check.get("name", ""),
+        "name": check_name,
         "detailsUrl": url,
         "runId": run_id,
         "jobId": job_id,
@@ -257,9 +258,10 @@ def analyze_check(
         return base
 
     metadata = fetch_run_metadata(run_id, repo_root)
-    log_text, log_error, log_status = fetch_check_log(
+    log_text, log_error, log_status, log_scope = fetch_check_log(
         run_id=run_id,
         job_id=job_id,
+        check_name=check_name,
         repo_root=repo_root,
     )
 
@@ -280,8 +282,11 @@ def analyze_check(
     snippet = extract_failure_snippet(log_text, max_lines=max_lines, context=context)
     base["status"] = "ok"
     base["run"] = metadata or {}
+    base["logScope"] = log_scope
     base["logSnippet"] = snippet
     base["logTail"] = tail_lines(log_text, max_lines)
+    if log_scope.get("ambiguous") and log_scope.get("note"):
+        base["note"] = log_scope["note"]
     return base
 
 
@@ -333,26 +338,78 @@ def fetch_run_metadata(run_id: str, repo_root: Path) -> dict[str, Any] | None:
 def fetch_check_log(
     run_id: str,
     job_id: str | None,
+    check_name: str,
     repo_root: Path,
-) -> tuple[str, str, str]:
-    log_text, log_error = fetch_run_log(run_id, repo_root)
-    if not log_error:
-        return log_text, "", "ok"
+) -> tuple[str, str, str, dict[str, Any]]:
+    """Return logs scoped to the failing job/check, not the whole run.
 
-    if is_log_pending_message(log_error) and job_id:
+    ``gh run view <run_id> --log`` concatenates every job in the run, so
+    extracting a failure snippet from it can surface output from an unrelated
+    job (e.g. reporting Integration Tests output for a failing Unit Tests
+    check). To tie the snippet to the failing job:
+
+    1. Prefer the job-scoped log via the jobs API when a job id is known.
+    2. Otherwise fall back to the run log, but isolate the failing job's lines
+       by its name before extracting a snippet.
+    3. If neither isolation strategy works, return the run log flagged as
+       ambiguous so callers can say the snippet may span jobs.
+
+    Returns ``(log_text, log_error, status, scope)`` where ``scope`` records
+    how the log was isolated.
+    """
+    job_fallback_note = ""
+    if job_id:
         job_log, job_error = fetch_job_log(job_id, repo_root)
         if job_log:
-            return job_log, "", "ok"
+            return job_log, "", "ok", {"mode": "job", "jobId": job_id}
         if job_error and is_log_pending_message(job_error):
-            return "", job_error, "pending"
-        if job_error:
-            return "", job_error, "error"
-        return "", log_error, "pending"
+            return "", job_error, "pending", {"mode": "job", "jobId": job_id}
+        job_fallback_note = (
+            job_error or "Job log unavailable; fell back to the run log."
+        )
 
-    if is_log_pending_message(log_error):
-        return "", log_error, "pending"
+    run_log, run_error = fetch_run_log(run_id, repo_root)
+    if run_error:
+        status = "pending" if is_log_pending_message(run_error) else "error"
+        return "", run_error, status, {"mode": "run", "ambiguous": True}
 
-    return "", log_error, "error"
+    if check_name:
+        filtered, matched = filter_run_log_by_job(run_log, check_name)
+        if matched:
+            scope: dict[str, Any] = {"mode": "run-filtered", "jobName": check_name}
+            if job_fallback_note:
+                scope["note"] = job_fallback_note
+            return filtered, "", "ok", scope
+        note = (
+            f"Could not isolate job '{check_name}' within the run log; "
+            "snippet may include output from other jobs."
+        )
+        return run_log, "", "ok", {"mode": "run-unfiltered", "ambiguous": True, "note": note}
+
+    note = "No job identity available; snippet may include output from other jobs."
+    return run_log, "", "ok", {"mode": "run-unfiltered", "ambiguous": True, "note": note}
+
+
+def filter_run_log_by_job(log_text: str, job_name: str) -> tuple[str, bool]:
+    """Keep only the lines emitted by ``job_name`` in a ``gh run view --log`` dump.
+
+    Each line of that output is ``<job name>\\t<step name>\\t<timestamp line>``.
+    The failing check's name (from ``gh pr checks``) matches the job-name prefix,
+    so an exact match on the first tab-delimited field isolates that job. Returns
+    ``(filtered_text, matched)`` and reports ``matched=False`` (rather than
+    guessing) when no line carries the job name, so the caller can flag ambiguity.
+    """
+    target = job_name.strip().lower()
+    if not target:
+        return log_text, False
+    kept: list[str] = []
+    for line in log_text.splitlines():
+        prefix = line.split("\t", 1)[0].strip().lower()
+        if prefix == target:
+            kept.append(line)
+    if not kept:
+        return log_text, False
+    return "\n".join(kept), True
 
 
 def fetch_run_log(run_id: str, repo_root: Path) -> tuple[str, str]:
@@ -456,6 +513,17 @@ def tail_lines(text: str, max_lines: int) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+def describe_scope(scope: dict[str, Any]) -> str:
+    mode = scope.get("mode", "")
+    if mode == "job":
+        return f"job log {scope.get('jobId', '')}".strip()
+    if mode == "run-filtered":
+        return f"run log filtered to job '{scope.get('jobName', '')}'"
+    if mode in ("run-unfiltered", "run"):
+        return "whole run log (could not isolate the failing job; snippet may span jobs)"
+    return mode or "unknown"
+
+
 def render_results(pr_number: str, results: Iterable[dict[str, Any]]) -> None:
     results_list = list(results)
     print(f"PR #{pr_number}: {len(results_list)} failing checks analyzed.")
@@ -472,6 +540,10 @@ def render_results(pr_number: str, results: Iterable[dict[str, Any]]) -> None:
             print(f"Job ID: {job_id}")
         status = result.get("status", "unknown")
         print(f"Status: {status}")
+
+        scope = result.get("logScope")
+        if scope:
+            print(f"Snippet scope: {describe_scope(scope)}")
 
         run_meta = result.get("run", {})
         if run_meta:
